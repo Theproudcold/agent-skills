@@ -75,8 +75,9 @@ agent-skills/
 新增或修改技能时遵循以下约束：
 
 1. 每个技能目录名必须与 `SKILL.md` frontmatter 中的 `name` 完全一致，且 `description` 非空。
-2. `skills/` 内严禁硬编码本机用户目录绝对路径（如 `/Users/...`、`/home/...`、`C:\Users\...`）。
-3. 修改完成后执行 `./scripts/doctor.sh` 验证无 `[FAIL]` 再提交。
+2. 保持低熵体量：`SKILL.md` 建议控制在 100 行以内、`description` 建议控制在 500 字符以内，大段示例或反例按需拆分至同级 `references/`。
+3. `skills/` 内严禁硬编码本机用户目录绝对路径（如 `/Users/...`、`/home/...`、`C:\Users\...`）。
+4. 修改完成后执行 `./scripts/doctor.sh` 验证无 `[FAIL]`（含自动校验 `references/`、`scripts/`、`assets/` 本地文件引用存在性）再提交。
 
 ## 许可
 

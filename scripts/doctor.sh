@@ -2,9 +2,10 @@
 # 个人技能仓库只读静态体检脚本（确定性防线）。
 #
 # 职责：
-# 1. 校验 skills/<name>/SKILL.md 的 frontmatter 合法性与目录名一致性（支持 YAML 多行 block scalar）。
+# 1. 校验 skills/<name>/SKILL.md 的 frontmatter 合法性、目录名一致性、行数（<=100）与 description 长度（<=500 字符）。
 # 2. 拦截 skills/ 下所有文本文件中的本机硬编码路径（/Users/、/home/、C:\Users\）。
-# 3. 检查本机客户端目录的挂载健康度（断链、实体目录漂移、多跳/非本仓软链、未挂载）。
+# 3. 校验 SKILL.md 正文中引用的本地相对资源文件（references/、scripts/、assets/）真实存在。
+# 4. 检查本机客户端目录的挂载健康度（断链、实体目录漂移、多跳/非本仓软链、未挂载）。
 # 约束：完全只读；兼容 macOS Bash 3.2 与 Linux；存在任意 [FAIL] 时退出码非 0。
 
 set -euo pipefail
@@ -85,8 +86,8 @@ is_target_detected() {
   esac
 }
 
-# 解析 SKILL.md 首个 YAML frontmatter 中的 name 与 description（兼容 > / >- / | / |- 多行文本）
-# 输出格式：STATUS<TAB>NAME<TAB>HAS_DESC（STATUS 为 OK 或 NO_FM）
+# 解析 SKILL.md 首个 YAML frontmatter 中的 name 与完整 description（兼容 > / >- / | / |- 多行文本）
+# 输出格式：STATUS<TAB>NAME<TAB>DESC_TEXT（STATUS 为 OK、NO_FM 或 UNCLOSED_FM）
 parse_frontmatter() {
   awk '
     function trim(s) {
@@ -102,13 +103,23 @@ parse_frontmatter() {
       }
       return trim(s)
     }
+    function append_desc(piece) {
+      piece = trim(piece)
+      gsub(/\t/, " ", piece)
+      if (piece == "") return
+      if (desc_text == "") {
+        desc_text = piece
+      } else {
+        desc_text = desc_text " " piece
+      }
+    }
     NR == 1 {
       sub(/^\357\273\277/, "")
       if (trim($0) == "---") {
         in_fm = 1
         next
       } else {
-        print "NO_FM\t\t0"
+        print "NO_FM\t\t"
         exit 0
       }
     }
@@ -121,9 +132,7 @@ parse_frontmatter() {
       }
       if (in_desc_block) {
         if (line ~ /^[ \t]+/) {
-          if (trim(line) != "") {
-            has_desc = 1
-          }
+          append_desc(line)
           next
         } else if (trim(line) == "") {
           next
@@ -141,9 +150,7 @@ parse_frontmatter() {
           if (val ~ /^[>|][+-]?[0-9]*$/ || val == "") {
             in_desc_block = 1
           } else {
-            if (unquote(val) != "") {
-              has_desc = 1
-            }
+            append_desc(unquote(val))
           }
         }
       }
@@ -151,9 +158,46 @@ parse_frontmatter() {
     END {
       if (!in_fm) exit 0
       if (!closed) {
-        print "UNCLOSED_FM\t" fm_name "\t" has_desc
+        print "UNCLOSED_FM\t" fm_name "\t" desc_text
       } else {
-        print "OK\t" fm_name "\t" has_desc
+        print "OK\t" fm_name "\t" desc_text
+      }
+    }
+  ' "$1"
+}
+
+# 提取 SKILL.md 中非代码围栏块内的本地相对资源路径（references/、scripts/、assets/）
+extract_local_refs() {
+  awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (line ~ /^[ \t]*(```|~~~)/) {
+        in_fence = !in_fence
+        next
+      }
+      if (in_fence) next
+
+      # 先去除 URL，避免将远程地址里的 /assets/ 或 /scripts/ 误判为本地文件引用
+      gsub(/https?:\/\/[^[:space:])>"'\''\]]+/, "", line)
+
+      while (match(line, /(references|scripts|assets)\/[A-Za-z0-9._\/-]+\.[A-Za-z0-9]+/)) {
+        ref = substr(line, RSTART, RLENGTH)
+        allow = 1
+        if (RSTART > 1) {
+          prev = substr(line, RSTART - 1, 1)
+          if (prev ~ /[A-Za-z0-9_-]/) {
+            allow = 0
+          } else if (prev == "/" && (RSTART < 3 || substr(line, RSTART - 2, 2) != "./")) {
+            allow = 0
+          } else if (prev == "/" && RSTART >= 4 && substr(line, RSTART - 3, 1) ~ /[A-Za-z0-9._-]/) {
+            allow = 0
+          }
+        }
+        if (allow && index(ref, "..") == 0 && !seen[ref]++) {
+          print ref
+        }
+        line = substr(line, RSTART + RLENGTH)
       }
     }
   ' "$1"
@@ -186,7 +230,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-echo "=== 1. 仓库 Frontmatter 与命名校验 ==="
+echo "=== 1. 仓库 Frontmatter 与体量校验 ==="
 SKILL_LIST=""
 if [ ! -d "$SKILLS_ROOT" ]; then
   log_fail "缺少技能目录: $SKILLS_ROOT"
@@ -205,9 +249,9 @@ else
     fi
 
     parsed="$(parse_frontmatter "$skill_md")"
-    fm_status="$(printf '%s' "$parsed" | awk -F'\t' '{print $1}')"
-    fm_name="$(printf '%s' "$parsed" | awk -F'\t' '{print $2}')"
-    fm_has_desc="$(printf '%s' "$parsed" | awk -F'\t' '{print $3}')"
+    fm_status="$(printf '%s\n' "$parsed" | awk -F'\t' '{print $1}')"
+    fm_name="$(printf '%s\n' "$parsed" | awk -F'\t' '{print $2}')"
+    fm_desc="$(printf '%s\n' "$parsed" | awk -F'\t' '{print $3}')"
 
     if [ "$fm_status" != "OK" ]; then
       log_fail "技能 '$skill' 的 SKILL.md 缺少合法 YAML frontmatter（状态: $fm_status）"
@@ -221,12 +265,22 @@ else
       log_fail "技能目录名 '$skill' 与 frontmatter name '$fm_name' 不一致"
       continue
     fi
-    if [ "$fm_has_desc" != "1" ]; then
+    if [ -z "$fm_desc" ]; then
       log_fail "技能 '$skill' 的 frontmatter description 为空"
       continue
     fi
 
-    log_pass "frontmatter 校验通过: $skill"
+    line_count="$(wc -l < "$skill_md" | tr -d '[:space:]')"
+    desc_len="$(printf '%s' "$fm_desc" | wc -m | tr -d '[:space:]')"
+
+    if [ "$line_count" -gt 100 ]; then
+      log_warn "技能 '$skill' 的 SKILL.md 共 ${line_count} 行（超过 100 行，建议将大段模板/反例拆至 references/）"
+    fi
+    if [ "$desc_len" -gt 500 ]; then
+      log_warn "技能 '$skill' 的 description 共 ${desc_len} 字符（超过 500 字符，建议精简以防全局上下文膨胀）"
+    fi
+
+    log_pass "frontmatter 校验通过: $skill (${line_count} 行, description ${desc_len} 字符)"
     if [ -z "$SKILL_LIST" ]; then
       SKILL_LIST="$skill"
     else
@@ -267,9 +321,36 @@ else
   log_pass "skills/ 下无用户主目录硬编码路径"
 fi
 
+echo ""
+echo "=== 3. 本地资源引用存在性校验 ==="
+if [ -n "$SKILL_LIST" ]; then
+  while IFS= read -r skill; do
+    [ -z "$skill" ] && continue
+    skill_md="$SKILLS_ROOT/$skill/SKILL.md"
+    missing_refs=""
+    refs="$(extract_local_refs "$skill_md")"
+    if [ -n "$refs" ]; then
+      while IFS= read -r ref; do
+        [ -z "$ref" ] && continue
+        if [ ! -e "$SKILLS_ROOT/$skill/$ref" ]; then
+          log_fail "技能 '$skill' 引用了不存在的本地文件: $ref"
+          missing_refs=1
+        fi
+      done <<EOF
+$refs
+EOF
+    fi
+    if [ -z "$missing_refs" ]; then
+      log_pass "本地资源引用校验通过: $skill"
+    fi
+  done <<EOF
+$SKILL_LIST
+EOF
+fi
+
 if [ "$REPO_ONLY" -eq 0 ] && [ -n "$SKILL_LIST" ]; then
   echo ""
-  echo "=== 3. 本机客户端挂载检查 ==="
+  echo "=== 4. 本机客户端挂载检查 ==="
   if [ -z "$TARGETS_CSV" ]; then
     TARGETS_CSV="$DEFAULT_TARGETS"
   fi
